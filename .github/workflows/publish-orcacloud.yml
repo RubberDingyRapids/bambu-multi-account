@@ -25,9 +25,10 @@ permissions:
   contents: write
 
 env:
-  UPSTREAM: persano/open-bamboo-networking
+  # persano renamed both repos 2026-12-01 (old names redirect)
+  UPSTREAM: persano/bamboo-network
   UPSTREAM_BRANCH: option-b-cloud-rescue
-  OBN_PLUGIN: persano/open-bambu-networking-plugin
+  OBN_PLUGIN: persano/bamboo-network-plugin
 
 concurrency:
   group: publish
@@ -68,15 +69,22 @@ jobs:
           # changed it: the newest such entry contained in our upstream is the library's release.
           obn_version=""; lib_release=""
           newest_plugin="$(curl -sSL "https://raw.githubusercontent.com/$OBN_PLUGIN/HEAD/open_bambu_networking.py" | sed -n 's/^# version = "\(.*\)"$/\1/p' | head -1)"
-          # persano moved the wheels into dist/ (2026-11-03); try there first, then the old root path
-          for whl in dist/open_bambu_networking_win_x86_64.whl open_bambu_networking_win_x86_64.whl; do
+          # persano moved the wheels into dist/ (2026-11-03) and renamed them bamboo_network_* (0.2.74,
+          # 2026-12-02; the package inside is still open_bambu_networking); newest layout first
+          for whl in dist/bamboo_network_win_x86_64.whl dist/open_bambu_networking_win_x86_64.whl open_bambu_networking_win_x86_64.whl; do
             rm -f obn_latest.whl
             curl -fsSL -o obn_latest.whl "https://github.com/$OBN_PLUGIN/raw/HEAD/$whl" && break || true
           done
           dll_in_whl="$(unzip -Z1 obn_latest.whl 2>/dev/null | grep -E 'win_x64/bambu_networking.dll$' | head -1 || true)"
           [ -n "$dll_in_whl" ] || echo "::warning::could not read the dll in persano's latest wheel; falling back to the changelog"
-          if [ -n "$newest_plugin" ] && [ -n "$dll_in_whl" ] && unzip -p obn_latest.whl "$dll_in_whl" | grep -a -q "${upstream:0:7}"; then
-            obn_version="$newest_plugin"
+          # since 0.2.72 the library has its own version line matching the plugin release (tag v0.2.74 on
+          # upstream) and the dll is stamped "version v0.2.74, ABI ..." instead of carrying the commit
+          up_tag="$(git -C upstream describe --tags --exact-match "$upstream" 2>/dev/null || true)"
+          if [ -n "$newest_plugin" ] && [ -n "$dll_in_whl" ]; then
+            unzip -p obn_latest.whl "$dll_in_whl" > obn_latest.dll
+            if grep -a -q "${upstream:0:7}" obn_latest.dll || { [ -n "$up_tag" ] && grep -a -q "version $up_tag, ABI" obn_latest.dll; }; then
+              obn_version="$newest_plugin"
+            fi
           fi
           while read -r ver sha; do
             if git -C upstream merge-base --is-ancestor "$sha" "$upstream" 2>/dev/null; then lib_release="$ver"; break; fi
@@ -85,11 +93,19 @@ jobs:
           text = open("obn_changelog.md", encoding="utf-8").read()
           for block in re.split(r"^## ", text, flags=re.M)[1:]:
               ver = block.split()[0]
-              m = re.search(r"open-bamboo-networking\s+`([0-9a-f]{7,40})`", block)
+              # "open-bamboo-networking `sha`" until 0.2.71, "persano/bamboo-network `sha`" or
+              # "`persano/bamboo-network` `sha`" since
+              m = re.search(r"(?:open-bamboo-networking|bamboo-network)`?\s+`([0-9a-f]{7,40})`", block)
               if m:
                   print(ver, m.group(1))
           EOF
           )
+          # persano rewrote the library history 2026-12-02, so changelog shas before that are gone;
+          # the newest release tag in our upstream still names the library's release
+          if [ -z "$lib_release" ]; then
+            t="$(git -C upstream describe --tags --abbrev=0 --match 'v[0-9]*' "$upstream" 2>/dev/null || true)"
+            [ -n "$t" ] && lib_release="${t#v}"
+          fi
           [ -n "$obn_version" ] || obn_version="$lib_release"
           [ -n "$lib_release" ] || lib_release="$obn_version"
           [ -n "$obn_version" ] || { echo "couldnt match upstream to an obn plugin release" >&2; exit 1; }
