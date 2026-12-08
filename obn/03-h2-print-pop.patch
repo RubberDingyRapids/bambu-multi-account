@@ -1,59 +1,71 @@
 From 7f74cff07bd1f2c1277b07a0822d2317bb55e56c Mon Sep 17 00:00:00 2001
 From: RubberDingyRapids <53348682+RubberDingyRapids@users.noreply.github.com>
 Date: Mon, 12 Oct 2026 08:55:26 +0100
-Subject: [PATCH] cloud: send PoP on /my/task for every region
+Subject: [PATCH] cloud: mytask_pop = 0 means auto; mytask_pop_disable turns PoP off
 
-Upstream (fe91d78, 0.2.54+) now attaches the PoP pair in every region by default, but still honours an explicit mytask_pop = 0, which the 0.2.27-0.2.30 templates wrote into every new obn.conf. An H2S on api.bambulab.com 403s on /my/task without the pair and prints with it (2026-10-08), so this build ignores mytask_pop and attaches the pair on every region, still key-match guarded; mytask_pop_disable = 1 turns it off.
+Upstream (5aed032, 0.2.77+) attaches the PoP pair to /my/task when the target printer reports secured mode, but an explicit mytask_pop = 0 still forces it off, and the 0.2.27-0.2.30 templates wrote that line into every new obn.conf. An H2S on api.bambulab.com 403s on /my/task without the pair and prints with it (2026-10-08). So this build treats mytask_pop = 0 like auto (follow the printer's secured mode) and makes mytask_pop_disable = 1 the real off switch, also for the 84033547 escalation retry.
 ---
- include/obn/config.hpp     |  8 ++++++++
- src/cloud_print.cpp        |  8 ++++----
+ include/obn/config.hpp     |  7 +++++++
+ src/cloud_print.cpp        | 10 +++++++---
  src/config.cpp             |  1 +
- tests/cloud_print_test.cpp | 17 ++++++++++++++---
- 4 files changed, 27 insertions(+), 7 deletions(-)
+ tests/cloud_print_test.cpp | 19 ++++++++++++++++---
+ 4 files changed, 31 insertions(+), 6 deletions(-)
 
 diff --git a/include/obn/config.hpp b/include/obn/config.hpp
-index 0778a26..8568b7a 100644
+index 3a820f0..5fac13d 100644
 --- a/include/obn/config.hpp
 +++ b/include/obn/config.hpp
-@@ -149,6 +149,14 @@ struct Settings {
-     // the absent-key (or `mytask_pop = auto`) default-on behaviour.
+@@ -158,6 +158,13 @@ struct Settings {
+     // the absent-key (or `mytask_pop = auto`) per-printer default.
      bool mytask_pop_set = false;
  
-+    // bambu-multi-account build: the PoP pair goes on /my/task for every
-+    // region (still key-match guarded), whatever mytask_pop says. The
-+    // 0.2.27-0.2.30 templates wrote `mytask_pop = 0` into every new obn.conf,
-+    // so an explicit 0 cannot tell a choice from a default, and an H2S on
-+    // api.bambulab.com 403'd without the pair (2026-10-08). Set
-+    // mytask_pop_disable = 1 to leave it off.
++    // bambu-multi-account build: an explicit `mytask_pop = 0` is treated as
++    // the default (per-printer gate). The 0.2.27-0.2.30 templates wrote it
++    // into every new obn.conf, so it cannot tell a choice from a default,
++    // and forcing the pair off breaks H2S/H2D cloud prints (2026-10-08).
++    // mytask_pop_disable = 1 is the real off switch.
 +    bool mytask_pop_disable = false;
 +
      // BambuSource logging — propagated to libBambuSource via obn.env
      std::string bambusource_log_level;
      std::string bambusource_log_stderr;
 diff --git a/src/cloud_print.cpp b/src/cloud_print.cpp
-index 5a63da1..6731dc5 100644
+index 47a7de4..7d031a3 100644
 --- a/src/cloud_print.cpp
 +++ b/src/cloud_print.cpp
-@@ -734,10 +734,10 @@ std::string build_task_body(const BBL::PrintParams& p,
+@@ -785,12 +785,15 @@ std::string build_task_body(const BBL::PrintParams& p,
  bool apply_mytask_pop(std::map<std::string, std::string>& hdrs,
-                       const std::string& region)
+                       const std::string& region, bool printer_secured)
  {
--    const auto& cfg = obn::config::current();
--    const bool on = !cfg.mytask_pop_set || cfg.mytask_pop;
--    if (!on) {
--        OBN_DEBUG("cloud_print: mytask_pop off (region=%s); PoP headers omitted",
-+    // bambu-multi-account build: on for every region unless
-+    // mytask_pop_disable (see config.hpp); mytask_pop is not consulted.
-+    if (obn::config::current().mytask_pop_disable) {
-+        OBN_DEBUG("cloud_print: mytask_pop_disable=1 (region=%s); PoP headers omitted",
-                   region.c_str());
++    // bambu-multi-account build: mytask_pop = 0 means the default and
++    // mytask_pop_disable = 1 forces the pair off (see config.hpp).
+     const auto& cfg = obn::config::current();
+-    const bool on = cfg.mytask_pop_set ? cfg.mytask_pop : printer_secured;
++    const bool forced_on = cfg.mytask_pop_set && cfg.mytask_pop;
++    const bool on = !cfg.mytask_pop_disable && (forced_on || printer_secured);
+     if (!on) {
+         OBN_DEBUG("cloud_print: mytask_pop off (region=%s, %s); PoP headers omitted",
+                   region.c_str(),
+-                  cfg.mytask_pop_set ? "config" : "target not secured");
++                  cfg.mytask_pop_disable ? "mytask_pop_disable" : "target not secured");
          return false;
      }
+     if (!obn::signing::add_pop_headers(hdrs)) {
+@@ -1209,7 +1212,8 @@ void Agent::retry_cloud_task_with_pop(const std::string& dev_id,
+         }
+     }
+     const auto& cfg = obn::config::current();
+-    const bool cfg_forced_off = cfg.mytask_pop_set && !cfg.mytask_pop;
++    // bambu-multi-account build: only mytask_pop_disable forces it off.
++    const bool cfg_forced_off = cfg.mytask_pop_disable;
+     std::map<std::string, std::string> probe;
+     const bool material_ok = obn::signing::add_pop_headers(probe);
+     if (!should_escalate_mytask_pop(params_match, pop_attached,
 diff --git a/src/config.cpp b/src/config.cpp
-index 1d35ee0..3027a8d 100644
+index d7bb80f..71f3a16 100644
 --- a/src/config.cpp
 +++ b/src/config.cpp
-@@ -140,6 +140,7 @@ void apply_key(Settings& out, const std::string& key, const std::string& val)
+@@ -150,6 +150,7 @@ void apply_key(Settings& out, const std::string& key, const std::string& val)
          out.mytask_pop_set = explicit_val;
          out.mytask_pop      = explicit_val ? truthy(val) : false;
      }
@@ -62,17 +74,17 @@ index 1d35ee0..3027a8d 100644
      else if (key == "bambusource_log_stderr")     out.bambusource_log_stderr = val;
      else if (key == "bambusource_log_to_file")   out.bambusource_log_to_file = val;
 diff --git a/tests/cloud_print_test.cpp b/tests/cloud_print_test.cpp
-index 4d55f4b..1c3f8c2 100644
+index cb89712..faef023 100644
 --- a/tests/cloud_print_test.cpp
 +++ b/tests/cloud_print_test.cpp
-@@ -969,11 +969,11 @@ static void test_mytask_pop_on_with_material_attaches_pair()
+@@ -1004,11 +1004,11 @@ static void test_mytask_pop_on_with_material_attaches_pair()
      // PoP must not clobber the client identity headers.
      CHECK(hdrs.at("X-BBL-Client-Name") == "BambuStudio");
  
--    // Explicit 0 forces the pair off even on the CN cloud, where the
--    // default would attach it.
-+    // mytask_pop_disable = 1 forces the pair off, even on the CN cloud
-+    // (bambu-multi-account build).
+-    // Explicit 0 forces the pair off even for a secured target on the CN
+-    // cloud, where the default would attach it.
++    // mytask_pop_disable = 1 forces the pair off even for a secured target
++    // on the CN cloud (bambu-multi-account build).
      {
          std::ofstream out(dir / "obn.conf");
 -        out << "mytask_pop = 0\n";
@@ -80,20 +92,22 @@ index 4d55f4b..1c3f8c2 100644
      }
      obn::config::load_or_create(dir.string());
      std::map<std::string, std::string> off;
-@@ -1009,6 +1009,17 @@ static void test_mytask_pop_auto_on_everywhere()
-     CHECK(cn.count("x-bbl-app-certification-id") == 1);
-     CHECK(cn.count("x-bbl-device-security-sign") == 1);
+@@ -1050,6 +1050,19 @@ static void test_mytask_pop_auto_on_everywhere()
+     CHECK(unsecured.count("x-bbl-app-certification-id") == 0);
+     CHECK(unsecured.count("x-bbl-device-security-sign") == 0);
  
 +    // bambu-multi-account build: the legacy template value mytask_pop = 0
-+    // still attaches the pair.
++    // behaves like auto (secured target gets the pair, unsecured does not).
 +    {
 +        std::ofstream out(dir / "obn.conf");
 +        out << "mytask_pop = 0\n";
 +    }
 +    obn::config::load_or_create(dir.string());
 +    std::map<std::string, std::string> legacy;
-+    CHECK(obn::cloud_print::test_apply_mytask_pop(legacy, "GLOBAL"));
++    CHECK(obn::cloud_print::test_apply_mytask_pop(legacy, "GLOBAL", true));
 +    CHECK(legacy.count("x-bbl-app-certification-id") == 1);
++    std::map<std::string, std::string> legacy_unsecured;
++    CHECK(!obn::cloud_print::test_apply_mytask_pop(legacy_unsecured, "GLOBAL", false));
 +
      std::filesystem::remove_all(dir);
  }
