@@ -3,13 +3,13 @@ From: RubberDingyRapids <53348682+RubberDingyRapids@users.noreply.github.com>
 Date: Mon, 12 Oct 2026 08:55:26 +0100
 Subject: [PATCH] cloud: mytask_pop = 0 means auto; mytask_pop_disable turns PoP off
 
-Upstream (5aed032, 0.2.77+) attaches the PoP pair to /my/task when the target printer reports secured mode, but an explicit mytask_pop = 0 still forces it off, and the 0.2.27-0.2.30 templates wrote that line into every new obn.conf. An H2S on api.bambulab.com 403s on /my/task without the pair and prints with it (2026-10-08). So this build treats mytask_pop = 0 like auto (follow the printer's secured mode) and makes mytask_pop_disable = 1 the real off switch, also for the 84033547 escalation retry.
+Upstream (5aed032, 0.2.77+) attaches the PoP pair to /my/task when the target printer reports secured mode, but an explicit mytask_pop = 0 still forces it off, and the 0.2.27-0.2.30 templates wrote that line into every new obn.conf. An H2S on api.bambulab.com 403s on /my/task without the pair and prints with it (2026-10-08). So this build treats mytask_pop = 0 like auto (follow the printer's secured mode) and makes mytask_pop_disable = 1 the real off switch, also for the retry that re-sends a refused task in the other shape (53a64ec).
 ---
  include/obn/config.hpp     |  7 +++++++
- src/cloud_print.cpp        | 10 +++++++---
+ src/cloud_print.cpp        | 11 +++++++---
  src/config.cpp             |  1 +
  tests/cloud_print_test.cpp | 19 ++++++++++++++++---
- 4 files changed, 31 insertions(+), 6 deletions(-)
+ 4 files changed, 32 insertions(+), 6 deletions(-)
 
 diff --git a/include/obn/config.hpp b/include/obn/config.hpp
 index 3a820f0..5fac13d 100644
@@ -51,16 +51,17 @@ index 47a7de4..7d031a3 100644
          return false;
      }
      if (!obn::signing::add_pop_headers(hdrs)) {
-@@ -1209,7 +1212,8 @@ void Agent::retry_cloud_task_with_pop(const std::string& dev_id,
+@@ -1233,7 +1236,9 @@ void Agent::retry_cloud_task_other_shape(const std::string& dev_id,
          }
      }
      const auto& cfg = obn::config::current();
 -    const bool cfg_forced_off = cfg.mytask_pop_set && !cfg.mytask_pop;
-+    // bambu-multi-account build: only mytask_pop_disable forces it off.
++    // bambu-multi-account build: only mytask_pop_disable forces it off
++    // (mytask_pop = 0 means auto, see config.hpp).
 +    const bool cfg_forced_off = cfg.mytask_pop_disable;
+     const bool cfg_forced_on  = cfg.mytask_pop_set &&  cfg.mytask_pop;
      std::map<std::string, std::string> probe;
      const bool material_ok = obn::signing::add_pop_headers(probe);
-     if (!should_escalate_mytask_pop(params_match, pop_attached,
 diff --git a/src/config.cpp b/src/config.cpp
 index d7bb80f..71f3a16 100644
 --- a/src/config.cpp
